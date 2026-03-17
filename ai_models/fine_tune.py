@@ -4,6 +4,7 @@ import argparse
 import math
 import gc
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -11,7 +12,9 @@ from torch import nn
 from torch.utils.data import Dataset, DataLoader, random_split
 from tqdm import tqdm
 
-from model_mla import AlphaQubitDecoder  # make sure this is on PYTHONPATH
+# Import both model implementations - standard transformer is default
+from model import AlphaQubitDecoder as AlphaQubitDecoderTransformer
+from model_mla import AlphaQubitDecoder as AlphaQubitDecoderMLA
 
 
 
@@ -22,15 +25,22 @@ from model_mla import AlphaQubitDecoder  # make sure this is on PYTHONPATH
 def parse_args():
     p = argparse.ArgumentParser("Fine‑tune AlphaQubit decoder on one experiment folder")
     p.add_argument("--dataset", required=True, help="Path to a *single* experiment folder (contains detection_events.b8 etc.)")
-    p.add_argument("--batch-size", "-b", type=int, default=1024, help="Mini‑batch size")
-    p.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
-    p.add_argument("--weight-decay", "-w", type=float, default=1e-3, help="L2 weight decay")
-    p.add_argument("--epochs", "-e", type=int, default=30, help="Number of training epochs")
-    p.add_argument("--train-samples", "-t", type=int, default=19880, help="Max # training shots")
-    p.add_argument("--valid-samples", "-v", type=int, default=5120, help="Max # validation shots")
+    p.add_argument("--batch-size", "-b", type=int, default=128, help="Mini‑batch size (paper: 128)")
+    p.add_argument("--lr", type=float, default=1e-5, help="Learning rate (paper: 1e-5 for fine-tuning)")
+    p.add_argument("--weight-decay", "-w", type=float, default=1e-3, help="L2 weight decay (paper: 1e-3)")
+    p.add_argument("--epochs", "-e", type=int, default=30, help="Number of training epochs (paper: 30)")
+    p.add_argument("--train-samples", "-t", type=int, default=50000, help="Max # training shots (paper: 50000)")
+    p.add_argument("--valid-samples", "-v", type=int, default=5000, help="Max # validation shots")
     p.add_argument("--patience", "-p", type=int, default=5, help="Early‑stopping patience (epochs)")
-    p.add_argument("--model_path", "-m",required=True, help="Specify the path of the model to load and save")
+    p.add_argument(
+        "--model_path",
+        "-m",
+        type=Path,
+        required=True,
+        help="Specify the path of the model to load and save",
+    )
     p.add_argument("--npu", action="store_true", help="Use available NPUs for training")
+    p.add_argument("--mla", action="store_true", help="Use MLA (Multi-head Latent Attention) model instead of standard transformer")
     return p.parse_args()
 
 # -----------------------------------------------------------------------------
@@ -110,6 +120,9 @@ def train_on_folder(folder: str, args, device):
     print(f"\n=== Fine‑tuning on {folder} ===")
     ds = SingleFolderDataset(folder)
 
+    model_path: Path = args.model_path
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+
     # limit samples if requested
     train_n = min(args.train_samples, len(ds))
     valid_n = min(args.valid_samples, len(ds) - train_n)
@@ -123,15 +136,27 @@ def train_on_folder(folder: str, args, device):
     valid_loader = DataLoader(valid_ds, batch_size=args.batch_size, pin_memory=True)
     test_loader  = DataLoader(test_ds,  batch_size=args.batch_size, pin_memory=True)
 
-    # model dimensions from dataset
-    model = AlphaQubitDecoder(
-        num_features=2,
-        hidden_dim=128,
-        num_stabilizers=ds.S_pad,
-        grid_size=ds.grid_size,
-        num_heads=4,
-        num_layers=3,
-    ).to(device)
+    # Select model architecture based on --mla flag
+    if args.mla:
+        print("Using MLA (Multi-head Latent Attention) model architecture")
+        model = AlphaQubitDecoderMLA(
+            num_features=2,
+            hidden_dim=256,
+            num_stabilizers=ds.S_pad,
+            grid_size=ds.grid_size,
+            num_heads=8,
+            num_layers=12,
+        ).to(device)
+    else:
+        print("Using standard transformer model architecture")
+        model = AlphaQubitDecoderTransformer(
+            num_features=2,
+            hidden_dim=256,
+            num_stabilizers=ds.S_pad,
+            grid_size=ds.grid_size,
+            num_heads=8,
+            num_layers=12,
+        ).to(device)
     if args.npu and hasattr(torch, "npu"):
         npu_count = getattr(torch.npu, "device_count", lambda: 1)()
         if npu_count > 1:
@@ -141,12 +166,12 @@ def train_on_folder(folder: str, args, device):
         print(f"Using {torch.cuda.device_count()} GPUs!")
         model = nn.DataParallel(model)
 
-    if os.path.exists(args.model_path):
+    if model_path.exists():
         try:
-            model.load_state_dict(torch.load(args.model_path, map_location="cpu"), strict=False)
-            print(f"Loaded base weights from {args.model_path}")
+            model.load_state_dict(torch.load(model_path, map_location="cpu"), strict=False)
+            print(f"Loaded base weights from {model_path}")
         except Exception as e:
-            print(f"[WARN] Could not load {args.model_path}: {e}")
+            print(f"[WARN] Could not load {model_path}: {e}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, steps_per_epoch=len(train_loader), epochs=args.epochs)
@@ -176,8 +201,8 @@ def train_on_folder(folder: str, args, device):
         print(f"Epoch {ep}: train {running/len(train_loader):.4f} | val {v_loss:.4f}")
         if v_loss < best_val:
             best_val = v_loss; patience_cnt = 0
-            torch.save(model.state_dict(), f"alphaqubit_{os.path.basename(folder)}.pth")
-            print("    ↳ saved best model for this dataset")
+            torch.save(model.state_dict(), model_path)
+            print(f"    ↳ saved best model for this dataset to {model_path}")
         else:
             patience_cnt += 1
             if patience_cnt >= args.patience:
@@ -185,7 +210,7 @@ def train_on_folder(folder: str, args, device):
                 break
 
     # test accuracy
-    best_path = f"alphaqubit_{os.path.basename(folder)}.pth"
+    best_path = model_path
     model.load_state_dict(torch.load(best_path, map_location=device))
     model.eval(); correct = total = 0
     with torch.no_grad():
@@ -204,13 +229,13 @@ def train_on_folder(folder: str, args, device):
 
 def main():
     args = parse_args()
-            if args.npu:
-            try:
-                import torch_npu  # patches torch to add NPU support
-            except ImportError:
-                print("Warning: torch_npu package is not installed; NPU support may be unavailable.")
+    if args.npu:
+        try:
+            import torch_npu  # patches torch to add NPU support
+        except ImportError:
+            print("Warning: torch_npu package is not installed; NPU support may be unavailable.")
 
-     if args.npu:
+    if args.npu:
         if hasattr(torch, "npu") and torch.npu.is_available():
             device = torch.device("npu")
         else:
